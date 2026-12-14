@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from gateway.limiter.leaky_bucket import TokenLeakyBucketLimiter
+from tests.fake_upstream import FALLBACK, PRIMARY, post_once, routed, samples, sse_reply
 
 
 @pytest.mark.asyncio
@@ -239,54 +240,6 @@ async def test_failed_request_ends_its_span_with_error_status(
     assert finished[0].status.status_code == StatusCode.ERROR, "the span records the failure"
 
 
-PRIMARY, FALLBACK = "mock-groq-primary", "mock-together-fallback"
-
-
-def _sse_upstream(*, drop: bool) -> httpx.Response:
-    async def body():
-        yield b'data: {"choices": [{"index": 0, "delta": {"content": "Hel"}, "finish_reason": null}]}\n\n'
-        if drop:
-            raise httpx.ReadError("upstream socket reset")
-        yield b'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n'
-
-    return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=body())
-
-
-def _upstream_replying(status: int, stream: bool) -> httpx.Response:
-    if status != 200:
-        return httpx.Response(status, json={"error": {"message": f"upstream {status}"}})
-    if stream:
-        return _sse_upstream(drop=False)
-    return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
-
-
-def _request_counts(metrics_text: str) -> dict:
-    return {
-        labels: float(value)
-        for labels, value in re.findall(r"^llm_requests_total\{(.*)\} (\S+)$", metrics_text, re.MULTILINE)
-    }
-
-
-async def _post_and_count(settings, upstream, payload, tripped=(), warm_up=False):
-    """POST once and return the response and the llm_requests_total series it moved."""
-    from gateway.main import create_app
-    from gateway.upstream.client import AsyncUpstreamClient
-
-    gateway = create_app(
-        settings=settings.model_copy(update={"cache_enabled": False}),
-        client=AsyncUpstreamClient(transport=httpx.MockTransport(upstream)),
-    )
-    for name in tripped:
-        await gateway.state.ctx.registry.get_provider(name).circuit_breaker.trip_manually()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway), base_url="http://test") as c:
-        if warm_up:
-            assert (await c.post("/v1/chat/completions", json=payload)).status_code == 200, "the warm-up is served"
-        before = _request_counts((await c.get("/metrics")).text)
-        resp = await c.post("/v1/chat/completions", json=payload)
-        after = _request_counts((await c.get("/metrics")).text)
-    return resp, {k: v - before.get(k, 0.0) for k, v in after.items() if v != before.get(k, 0.0)}
-
-
 def _series(model: str, provider: str, status: str, stream: bool) -> str:
     return f'model="{model}",provider="{provider}",status="{status}",stream="{str(stream).lower()}"'
 
@@ -309,14 +262,11 @@ def _series(model: str, provider: str, status: str, stream: bool) -> str:
 async def test_each_chat_response_is_counted_once_under_the_status_the_client_got(
     test_settings, stream, primary, fallback, tripped, http_status, counted_provider
 ):
-    def upstream(request: httpx.Request) -> httpx.Response:
-        return _upstream_replying(primary if ":8001" in str(request.url) else fallback, stream)
-
     payload = {"model": "count-outcomes", "messages": [{"role": "user", "content": "hi"}], "stream": stream}
-    resp, increments = await _post_and_count(test_settings, upstream, payload, tripped=tripped)
+    posted = await post_once(test_settings, routed(primary, fallback, stream), payload, tripped=tripped)
 
-    assert resp.status_code == http_status, resp.text
-    assert increments == {_series("count-outcomes", counted_provider, str(http_status), stream): 1.0}, (
+    assert posted.response.status_code == http_status, posted.response.text
+    assert posted.requests == {_series("count-outcomes", counted_provider, str(http_status), stream): 1.0}, (
         "exactly one increment, labeled with the status the client received"
     )
 
@@ -365,12 +315,10 @@ async def test_requests_the_limiter_rejects_are_counted_without_a_provider(test_
     })
     prompt = "word " * 50 if http_status == 413 else "hi"
     payload = {"model": "count-limited", "messages": [{"role": "user", "content": prompt}], "stream": stream}
-    resp, increments = await _post_and_count(
-        settings, lambda request: _upstream_replying(200, stream), payload, warm_up=http_status == 429
-    )
+    posted = await post_once(settings, routed(200, 200, stream), payload, warm_up=http_status == 429)
 
-    assert resp.status_code == http_status, resp.text
-    assert increments == {_series("count-limited", "none", str(http_status), stream): 1.0}, (
+    assert posted.response.status_code == http_status, posted.response.text
+    assert posted.requests == {_series("count-limited", "none", str(http_status), stream): 1.0}, (
         "a limiter rejection is counted once, with no provider"
     )
 
@@ -378,10 +326,12 @@ async def test_requests_the_limiter_rejects_are_counted_without_a_provider(test_
 @pytest.mark.asyncio
 async def test_stream_that_fails_after_headers_is_counted_as_502(test_settings):
     payload = {"model": "count-dropped", "messages": [{"role": "user", "content": "hi"}], "stream": True}
-    resp, increments = await _post_and_count(test_settings, lambda request: _sse_upstream(drop=True), payload)
+    posted = await post_once(test_settings, lambda request: sse_reply(drop=True), payload)
 
-    assert resp.status_code == 200 and '"code": 502' in resp.text, "headers went out, then an error event with code 502"
-    assert increments == {_series("count-dropped", PRIMARY, "502", True): 1.0}, (
+    assert posted.response.status_code == 200 and '"code": 502' in posted.response.text, (
+        "headers went out, then an error event with code 502"
+    )
+    assert posted.requests == {_series("count-dropped", PRIMARY, "502", True): 1.0}, (
         "the failed stream is counted once, as a 502 and not a 200"
     )
 
@@ -416,9 +366,9 @@ async def test_non_streaming_reply_with_unusable_usage_is_served_and_traced(test
     payload = {"model": "llama3-8b", "messages": [{"role": "user", "content": "null usage"}], "stream": False}
     transport = httpx.ASGITransport(app=gateway, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        before = _request_counts((await c.get("/metrics")).text)
+        before = samples((await c.get("/metrics")).text, "llm_requests_total")
         resp = await c.post("/v1/chat/completions", json=payload)
-        after = _request_counts((await c.get("/metrics")).text)
+        after = samples((await c.get("/metrics")).text, "llm_requests_total")
     finished = [s for s in spans.get_finished_spans() if s.name == "chat llama3-8b"]
     spans.shutdown()
 
@@ -470,9 +420,9 @@ async def test_non_streaming_tool_call_reply_without_content_is_relayed_and_not_
     }
     transport = httpx.ASGITransport(app=gateway, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        before = _request_counts((await c.get("/metrics")).text)
+        before = samples((await c.get("/metrics")).text, "llm_requests_total")
         resp = await c.post("/v1/chat/completions", json=payload)
-        after = _request_counts((await c.get("/metrics")).text)
+        after = samples((await c.get("/metrics")).text, "llm_requests_total")
         repeat = await c.post("/v1/chat/completions", json=payload)
     finished = [s for s in spans.get_finished_spans() if s.name == "chat llama3-8b"]
     spans.shutdown()
@@ -500,10 +450,10 @@ async def test_non_streaming_non_finite_reply_is_not_counted_as_served_or_cached
     payload = {"model": "nan-reply", "messages": [{"role": "user", "content": "nan reply"}], "stream": False}
     transport = httpx.ASGITransport(app=gateway, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        before = _request_counts((await c.get("/metrics")).text)
+        before = samples((await c.get("/metrics")).text, "llm_requests_total")
         first = await c.post("/v1/chat/completions", json=payload)
         repeat = await c.post("/v1/chat/completions", json=payload)
-        after = _request_counts((await c.get("/metrics")).text)
+        after = samples((await c.get("/metrics")).text, "llm_requests_total")
 
     assert first.status_code == 503, first.text
     assert first.json()["error"]["type"] == "all_providers_unavailable"

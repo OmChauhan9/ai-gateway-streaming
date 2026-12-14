@@ -20,9 +20,14 @@ class UpstreamException(Exception):
 
 
 class UpstreamConnectionError(UpstreamException):
-    """Network connection failure, DNS failure, or connection timeout."""
-    def __init__(self, provider: str, message: str):
+    """Network connection failure, DNS failure, or timeout.
+
+    `reached_provider` is False when the request never left the gateway: no connection was made,
+    or none was free in the pool. The provider then cannot have started a completion for it.
+    """
+    def __init__(self, provider: str, message: str, reached_provider: bool = True):
         super().__init__(provider, None, message)
+        self.reached_provider = reached_provider
 
 
 class UpstreamRateLimitedError(UpstreamException):
@@ -35,6 +40,10 @@ class UpstreamServerError(UpstreamException):
     """HTTP 5xx Server Error from upstream."""
     def __init__(self, provider: str, status_code: int, message: str):
         super().__init__(provider, status_code, message)
+
+
+class UpstreamMalformedReplyError(UpstreamServerError):
+    """A 2xx reply whose body the gateway cannot use. The provider still generated, and may bill, it."""
 
 
 class UpstreamAuthError(UpstreamException):
@@ -109,7 +118,11 @@ class AsyncUpstreamClient:
 
         try:
             resp = await self.client.send(req, stream=True)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError) as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise UpstreamConnectionError(
+                provider.name, f"Connection failed: {str(exc)}", reached_provider=False
+            ) from exc
+        except httpx.NetworkError as exc:
             raise UpstreamConnectionError(provider.name, f"Connection failed: {str(exc)}") from exc
         except httpx.TimeoutException as exc:
             raise UpstreamConnectionError(provider.name, f"Request timed out: {str(exc)}") from exc
@@ -152,7 +165,11 @@ class AsyncUpstreamClient:
 
         try:
             resp = await self.client.post(url, json=payload, headers=headers, timeout=timeout)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError) as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise UpstreamConnectionError(
+                provider.name, f"Connection failed: {str(exc)}", reached_provider=False
+            ) from exc
+        except httpx.NetworkError as exc:
             raise UpstreamConnectionError(provider.name, f"Connection failed: {str(exc)}") from exc
         except httpx.TimeoutException as exc:
             raise UpstreamConnectionError(provider.name, f"Timeout: {str(exc)}") from exc
@@ -175,10 +192,10 @@ class AsyncUpstreamClient:
             # Python's parser accepts NaN, Infinity and 1e999, but the gateway's response encoder does not.
             json.dumps(data, allow_nan=False)
         except ValueError as exc:
-            raise UpstreamServerError(provider.name, resp.status_code, f"Malformed JSON body: {exc}") from exc
+            raise UpstreamMalformedReplyError(provider.name, resp.status_code, f"Malformed JSON body: {exc}") from exc
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not all(
             isinstance(choice, dict) and isinstance(choice.get("message"), dict) for choice in choices
         ):
-            raise UpstreamServerError(provider.name, resp.status_code, "Reply has no list of choices with messages")
+            raise UpstreamMalformedReplyError(provider.name, resp.status_code, "Reply has no list of choices with messages")
         return data
