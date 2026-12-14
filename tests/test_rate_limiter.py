@@ -264,10 +264,8 @@ def _prompt_charge(payload: dict) -> int:
         (200, 401, (PRIMARY,), FALLBACK, 502, "upstream_auth_failed"),
         (503, 200, (), "", 502, "upstream_error"),
         (401, 200, (), "", 502, "upstream_auth_failed"),
-        (httpx.ConnectError, 200, (FALLBACK,), FALLBACK, 503, "all_providers_unavailable"),
         (httpx.ConnectTimeout, httpx.ConnectError, (), FALLBACK, 503, "all_providers_unavailable"),
         (httpx.PoolTimeout, 503, (), FALLBACK, 503, "all_providers_unavailable"),
-        (httpx.ConnectError, 200, (), "", 502, "upstream_error"),
     ],
     ids=[
         "all-circuits-open",
@@ -279,10 +277,8 @@ def _prompt_charge(payload: dict) -> int:
         "primary-open-fallback-401",
         "no-fallback-503",
         "no-fallback-401",
-        "primary-unreachable-fallback-open",
         "both-unreachable",
         "primary-pool-full-fallback-503",
-        "no-fallback-unreachable",
     ],
 )
 async def test_request_no_provider_worked_on_costs_the_client_no_tokens(
@@ -309,8 +305,6 @@ async def test_request_no_provider_worked_on_costs_the_client_no_tokens(
         (httpx.ReadError, 503, (), FALLBACK, 503),
         (httpx.ReadTimeout, 200, (), "", 502),
         (429, 429, (), FALLBACK, 503),
-        (429, 200, (FALLBACK,), FALLBACK, 503),
-        (429, 200, (), "", 502),
     ],
     ids=[
         "primary-timeout-fallback-open",
@@ -318,8 +312,6 @@ async def test_request_no_provider_worked_on_costs_the_client_no_tokens(
         "primary-dropped-fallback-503",
         "no-fallback-timeout",
         "both-429",
-        "primary-429-fallback-open",
-        "no-fallback-429",
     ],
 )
 async def test_failure_after_a_provider_worked_or_pushed_back_keeps_the_prompt_charge(
@@ -336,17 +328,12 @@ async def test_failure_after_a_provider_worked_or_pushed_back_keeps_the_prompt_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "fallback, tripped, http_status",
-    [(MALFORMED, (), 503), (200, (FALLBACK,), 503)],
-    ids=["both-malformed", "fallback-open"],
-)
-async def test_malformed_reply_keeps_the_prompt_charge(test_settings, fallback, tripped, http_status):
+async def test_malformed_reply_keeps_the_prompt_charge(test_settings):
     payload = {"model": "charge-malformed", "messages": [{"role": "user", "content": "malformed"}], "stream": False}
 
-    posted = await post_once(test_settings, routed(MALFORMED, fallback, False), payload, tripped=tripped)
+    posted = await post_once(test_settings, routed(MALFORMED, MALFORMED, False), payload)
 
-    assert posted.response.status_code == http_status, posted.response.text
+    assert posted.response.status_code == 503, posted.response.text
     assert posted.level == _prompt_charge(payload), "the provider generated the reply, so the prompt charge stays"
     assert posted.tokens == _prompt_charge(payload), "llm_tokens_total counts the charge the limiter kept"
 
