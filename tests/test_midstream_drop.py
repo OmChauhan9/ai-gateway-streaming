@@ -1,11 +1,11 @@
 """Integration tests for handling upstream mid-stream disconnection edge cases."""
 
 import asyncio
-import re
 import time
 import httpx
 import pytest
 from gateway.stream.interceptor import telemetry_stream_interceptor
+from tests.fake_upstream import PRIMARY, total
 
 
 @pytest.mark.asyncio
@@ -274,15 +274,11 @@ async def test_close_while_parked_at_yield_reports_streamed_tokens():
 
 
 def _requests_total(metrics_text: str, status: str) -> float:
-    labels = f'model="llama3-8b",provider="mock-groq-primary",status="{status}",stream="true"'
-    match = re.search(rf"^llm_requests_total\{{{labels}\}} (\S+)$", metrics_text, re.MULTILINE)
-    return float(match.group(1)) if match else 0.0
+    return total(metrics_text, "llm_requests_total", model="llama3-8b", provider=PRIMARY, status=status, stream="true")
 
 
 def _tokens_total(metrics_text: str, kind: str) -> float:
-    labels = f'model="llama3-8b",provider="mock-groq-primary",type="{kind}"'
-    match = re.search(rf"^llm_tokens_total\{{{labels}\}} (\S+)$", metrics_text, re.MULTILINE)
-    return float(match.group(1)) if match else 0.0
+    return total(metrics_text, "llm_tokens_total", model="llama3-8b", provider=PRIMARY, type=kind)
 
 
 @pytest.mark.asyncio

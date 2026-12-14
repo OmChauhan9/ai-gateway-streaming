@@ -49,11 +49,37 @@ from gateway.upstream.client import (
     UpstreamAuthError,
     UpstreamClientError,
     UpstreamConnectionError,
+    UpstreamMalformedReplyError,
     UpstreamRateLimitedError,
     UpstreamServerError,
 )
 
 PROVIDER_FAILURES = (UpstreamConnectionError, UpstreamServerError, UpstreamRateLimitedError, UpstreamAuthError)
+
+
+def _keeps_prompt_charge(failure: Exception) -> bool:
+    """Whether a failed provider call still costs the client its prompt charge.
+
+    The charge stays when the provider may have generated a completion, which it bills: a timeout or
+    lost connection after the request was sent, or a 2xx reply the gateway cannot use. It also stays
+    when the provider asked the gateway to slow down (429), so that clients feel the backpressure.
+    """
+    if isinstance(failure, (UpstreamRateLimitedError, UpstreamMalformedReplyError)):
+        return True
+    return isinstance(failure, UpstreamConnectionError) and failure.reached_provider
+
+
+class UnservedRequest(HTTPException):
+    """A 502 or 503: no provider's reply reached the client.
+
+    `refund_prompt` is True when the gateway made no provider call, or when none of its calls failed
+    in a way that keeps the prompt charge. `prompt_tokens_kept` is the charge the limiter kept otherwise.
+    """
+
+    def __init__(self, status_code: int, detail, refund_prompt: bool):
+        super().__init__(status_code=status_code, detail=detail)
+        self.refund_prompt = refund_prompt
+        self.prompt_tokens_kept = 0
 
 
 class GatewayContext:
@@ -172,7 +198,9 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
                 },
             )
 
-    def _cannot_serve(last_exc: Optional[Exception], status_code: int, detail) -> HTTPException:
+    def _cannot_serve(failures: list[Exception], status_code: int, detail) -> UnservedRequest:
+        """The error for a request no provider served, given each provider call's failure in order."""
+        last_exc = failures[-1] if failures else None
         # The gateway calls providers with its own key, so a 401/403 means the gateway is
         # misconfigured, and the provider's body is not the caller's to see.
         if isinstance(last_exc, UpstreamAuthError):
@@ -186,7 +214,8 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
                     "type": "upstream_auth_failed",
                 }
             }
-        return HTTPException(status_code=status_code, detail=detail)
+        refund_prompt = not any(_keeps_prompt_charge(failure) for failure in failures)
+        return UnservedRequest(status_code, detail, refund_prompt=refund_prompt)
 
     async def _fail_over(send, payload: ChatCompletionRequest, primary_exc: Exception, span):
         """After the primary failed, serve from the fallback or raise a 503 (502 on a provider auth rejection).
@@ -195,7 +224,7 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
         """
         fallback = ctx.registry.get_provider(ctx.registry.fallback_name)
         permit = fallback.circuit_breaker.try_acquire()
-        last_exc = primary_exc
+        failures = [primary_exc]
         if permit is None:
             message = f"Primary failed and fallback circuit is OPEN: {primary_exc}"
         else:
@@ -203,7 +232,7 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
             try:
                 return fallback, permit, await send(fallback, payload)
             except PROVIDER_FAILURES as fb_exc:
-                last_exc = fb_exc
+                failures.append(fb_exc)
                 permit.fail()
                 message = f"Both primary and fallback failed: {fb_exc}"
             except BaseException as exc:
@@ -212,10 +241,10 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
                 raise
         ctx.otel.record_completion_telemetry(span, 0, 0, 0, fallback_used=permit is not None, error=message)
         raise _cannot_serve(
-            last_exc,
+            failures,
             status.HTTP_503_SERVICE_UNAVAILABLE,
             {"error": {"message": message, "type": "all_providers_unavailable"}},
-        ) from last_exc
+        ) from failures[-1]
 
     # -------------------------------------------------------------------------
     # Core Endpoint: POST /v1/chat/completions
@@ -240,7 +269,7 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
                 is_stream=payload.stream,
                 ttft_ms=0.0,
                 tpot_ms=0.0,
-                prompt_tokens=0,
+                prompt_tokens=exc.prompt_tokens_kept if isinstance(exc, UnservedRequest) else 0,
                 completion_tokens=0,
                 total_latency_ms=(time.perf_counter() - req_start_time) * 1000.0,
             )
@@ -289,14 +318,15 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
                 )
 
         try:
-            return await _serve_admitted(payload, client_key, req_id, prompt_tokens, req_start_time)
-        except HTTPException as exc:
-            if exc.status_code >= 500:
-                # No provider served the request, so the client pays nothing for it.
+            return await _serve_charged(payload, client_key, req_id, prompt_tokens, req_start_time)
+        except UnservedRequest as exc:
+            if exc.refund_prompt:
                 await ctx.limiter.release_or_adjust(client_key, prompt_tokens, 0)
+            else:
+                exc.prompt_tokens_kept = prompt_tokens
             raise
 
-    async def _serve_admitted(
+    async def _serve_charged(
         payload: ChatCompletionRequest,
         client_key: str,
         req_id: str,
@@ -346,9 +376,10 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
         try:
             target_provider, permit, is_fallback = ctx.registry.admit()
         except AllProvidersUnavailableException as apue:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error": {"message": str(apue), "type": "all_providers_unavailable"}},
+            raise _cannot_serve(
+                [],
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                {"error": {"message": str(apue), "type": "all_providers_unavailable"}},
             )
 
         # Start OpenTelemetry GenAI Span
@@ -383,7 +414,7 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
                         span, 0, 0, 0, fallback_used=fallback_diverted, error=str(exc)
                     )
                     raise _cannot_serve(
-                        exc,
+                        [exc],
                         status.HTTP_502_BAD_GATEWAY,
                         {"error": {"message": f"Upstream failure: {str(exc)}", "type": "upstream_error"}},
                     ) from exc
@@ -537,7 +568,7 @@ def create_app(settings: Optional[Settings] = None, client: Optional[AsyncUpstre
                         span, 0, 0, 0, fallback_used=fallback_diverted, error=str(exc)
                     )
                     raise _cannot_serve(
-                        exc,
+                        [exc],
                         status.HTTP_502_BAD_GATEWAY,
                         {"error": {"message": f"Upstream error: {str(exc)}", "type": "upstream_error"}},
                     ) from exc

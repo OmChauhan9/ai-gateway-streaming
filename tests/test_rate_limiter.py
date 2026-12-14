@@ -1,7 +1,6 @@
 """Unit and integration tests for Token Leaky-Bucket Rate Limiter."""
 
 import asyncio
-import re
 from types import SimpleNamespace
 
 import httpx
@@ -10,6 +9,7 @@ from gateway.limiter.tokenizer_estimator import estimate_prompt_tokens, estimate
 from gateway.limiter import leaky_bucket
 from gateway.limiter.leaky_bucket import TokenLeakyBucketLimiter, RateLimitExceeded
 from gateway.schemas.openai import ChatCompletionRequest, ChatMessage
+from tests.fake_upstream import FALLBACK, MALFORMED, PRIMARY, post_once, routed
 
 
 def test_token_estimation():
@@ -246,62 +246,8 @@ async def test_non_streaming_request_charges_upstream_completion_tokens(client):
     assert status["level"] == expected, "bucket holds the prompt estimate plus upstream completion tokens"
 
 
-PRIMARY, FALLBACK = "mock-groq-primary", "mock-together-fallback"
-
-
-def _tokens_counted(metrics_text: str, model: str) -> float:
-    return sum(
-        float(value)
-        for value in re.findall(rf'^llm_tokens_total\{{model="{model}",.*\}} (\S+)$', metrics_text, re.MULTILINE)
-    )
-
-
-def _upstream(primary: int, fallback: int, stream: bool):
-    def reply(request: httpx.Request) -> httpx.Response:
-        code = fallback if ":8002" in str(request.url) else primary
-        if code != 200:
-            return httpx.Response(code, json={"error": {"message": f"upstream {code}", "type": "upstream"}})
-        if stream:
-            return httpx.Response(
-                200,
-                headers={"Content-Type": "text/event-stream"},
-                content=b'data: {"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]}\n\n'
-                b"data: [DONE]\n\n",
-            )
-        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
-
-    return reply
-
-
-async def _post_and_measure(settings, primary, fallback, tripped, payload, held=0):
-    """POST once, with `held` tokens already in the client's bucket.
-
-    Returns the response, the bucket level before and after, and the llm_tokens_total it moved.
-    """
-    from gateway.main import create_app
-    from gateway.upstream.client import AsyncUpstreamClient
-
-    gateway = create_app(
-        settings=settings.model_copy(update={"cache_enabled": False}),
-        client=AsyncUpstreamClient(transport=httpx.MockTransport(_upstream(primary, fallback, payload["stream"]))),
-    )
-    ctx = gateway.state.ctx
-    ctx.limiter.leak_rate = 1e-9
-    for name in tripped:
-        breaker = ctx.registry.get_provider(name).circuit_breaker
-        breaker.recovery_timeout = 60.0
-        await breaker.trip_manually()
-    if held:
-        await ctx.limiter.acquire("charge-client", held)
-    auth = {"Authorization": "Bearer charge-client"}
-    transport = httpx.ASGITransport(app=gateway, raise_app_exceptions=False)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        level_before = (await c.get("/v1/rate-limiter/status", headers=auth)).json()["bucket"]["level"]
-        tokens_before = _tokens_counted((await c.get("/metrics")).text, payload["model"])
-        resp = await c.post("/v1/chat/completions", json=payload, headers=auth)
-        level = (await c.get("/v1/rate-limiter/status", headers=auth)).json()["bucket"]["level"]
-        tokens = _tokens_counted((await c.get("/metrics")).text, payload["model"]) - tokens_before
-    return resp, level_before, level, tokens
+def _prompt_charge(payload: dict) -> int:
+    return estimate_request_tokens(ChatCompletionRequest(**payload))
 
 
 @pytest.mark.asyncio
@@ -318,6 +264,10 @@ async def _post_and_measure(settings, primary, fallback, tripped, payload, held=
         (200, 401, (PRIMARY,), FALLBACK, 502, "upstream_auth_failed"),
         (503, 200, (), "", 502, "upstream_error"),
         (401, 200, (), "", 502, "upstream_auth_failed"),
+        (httpx.ConnectError, 200, (FALLBACK,), FALLBACK, 503, "all_providers_unavailable"),
+        (httpx.ConnectTimeout, httpx.ConnectError, (), FALLBACK, 503, "all_providers_unavailable"),
+        (httpx.PoolTimeout, 503, (), FALLBACK, 503, "all_providers_unavailable"),
+        (httpx.ConnectError, 200, (), "", 502, "upstream_error"),
     ],
     ids=[
         "all-circuits-open",
@@ -329,20 +279,76 @@ async def _post_and_measure(settings, primary, fallback, tripped, payload, held=
         "primary-open-fallback-401",
         "no-fallback-503",
         "no-fallback-401",
+        "primary-unreachable-fallback-open",
+        "both-unreachable",
+        "primary-pool-full-fallback-503",
+        "no-fallback-unreachable",
     ],
 )
-async def test_request_the_gateway_cannot_serve_costs_the_client_no_tokens(
+async def test_request_no_provider_worked_on_costs_the_client_no_tokens(
     test_settings, stream, primary, fallback, tripped, fallback_name, http_status, error_type
 ):
     settings = test_settings.model_copy(update={"fallback_provider_name": fallback_name})
     payload = {"model": "charge-unserved", "messages": [{"role": "user", "content": "unserved"}], "stream": stream}
 
-    resp, level_before, level, tokens = await _post_and_measure(settings, primary, fallback, tripped, payload, held=100)
+    posted = await post_once(settings, routed(primary, fallback, stream), payload, tripped=tripped, held=100)
 
-    assert resp.status_code == http_status, resp.text
-    assert resp.json()["error"]["type"] == error_type
-    assert level == level_before, "the prompt charge is refunded once, leaving other charges in place"
-    assert level - level_before == tokens, "the limiter charge matches llm_tokens_total"
+    assert posted.response.status_code == http_status, posted.response.text
+    assert posted.response.json()["error"]["type"] == error_type
+    assert posted.level == posted.level_before, "the prompt charge is refunded once, leaving other charges in place"
+    assert posted.tokens == 0, "llm_tokens_total counts nothing either"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "nonstream"])
+@pytest.mark.parametrize(
+    "primary, fallback, tripped, fallback_name, http_status",
+    [
+        (httpx.ReadTimeout, 200, (FALLBACK,), FALLBACK, 503),
+        (503, httpx.ReadTimeout, (), FALLBACK, 503),
+        (httpx.ReadError, 503, (), FALLBACK, 503),
+        (httpx.ReadTimeout, 200, (), "", 502),
+        (429, 429, (), FALLBACK, 503),
+        (429, 200, (FALLBACK,), FALLBACK, 503),
+        (429, 200, (), "", 502),
+    ],
+    ids=[
+        "primary-timeout-fallback-open",
+        "primary-503-fallback-timeout",
+        "primary-dropped-fallback-503",
+        "no-fallback-timeout",
+        "both-429",
+        "primary-429-fallback-open",
+        "no-fallback-429",
+    ],
+)
+async def test_failure_after_a_provider_worked_or_pushed_back_keeps_the_prompt_charge(
+    test_settings, stream, primary, fallback, tripped, fallback_name, http_status
+):
+    settings = test_settings.model_copy(update={"fallback_provider_name": fallback_name})
+    payload = {"model": "charge-kept", "messages": [{"role": "user", "content": "kept"}], "stream": stream}
+
+    posted = await post_once(settings, routed(primary, fallback, stream), payload, tripped=tripped, held=100)
+
+    assert posted.response.status_code == http_status, posted.response.text
+    assert posted.level - posted.level_before == _prompt_charge(payload), "the prompt charge stays"
+    assert posted.tokens == _prompt_charge(payload), "llm_tokens_total counts the charge the limiter kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback, tripped, http_status",
+    [(MALFORMED, (), 503), (200, (FALLBACK,), 503)],
+    ids=["both-malformed", "fallback-open"],
+)
+async def test_malformed_reply_keeps_the_prompt_charge(test_settings, fallback, tripped, http_status):
+    payload = {"model": "charge-malformed", "messages": [{"role": "user", "content": "malformed"}], "stream": False}
+
+    posted = await post_once(test_settings, routed(MALFORMED, fallback, False), payload, tripped=tripped)
+
+    assert posted.response.status_code == http_status, posted.response.text
+    assert posted.level == _prompt_charge(payload), "the provider generated the reply, so the prompt charge stays"
+    assert posted.tokens == _prompt_charge(payload), "llm_tokens_total counts the charge the limiter kept"
 
 
 @pytest.mark.asyncio
@@ -351,10 +357,10 @@ async def test_request_the_gateway_cannot_serve_costs_the_client_no_tokens(
 async def test_relayed_client_error_keeps_the_prompt_charge(test_settings, stream, primary, fallback):
     payload = {"model": "charge-relayed", "messages": [{"role": "user", "content": "bad request"}], "stream": stream}
 
-    resp, _, level, _ = await _post_and_measure(test_settings, primary, fallback, (), payload)
+    posted = await post_once(test_settings, routed(primary, fallback, stream), payload)
 
-    assert resp.status_code == 400, resp.text
-    assert level == estimate_request_tokens(ChatCompletionRequest(**payload)), "a client fault keeps the prompt charge"
+    assert posted.response.status_code == 400, posted.response.text
+    assert posted.level == _prompt_charge(payload), "a client fault keeps the prompt charge"
 
 
 @pytest.mark.asyncio
@@ -366,7 +372,7 @@ async def test_limiter_rejection_charges_nothing(test_settings, stream, http_sta
     payload = {"model": "charge-limited", "messages": [{"role": "user", "content": prompt}], "stream": stream}
 
     held = 10 if http_status == 429 else 0
-    resp, level_before, level, _ = await _post_and_measure(settings, 200, 200, (), payload, held=held)
+    posted = await post_once(settings, routed(200, 200, stream), payload, held=held)
 
-    assert resp.status_code == http_status, resp.text
-    assert level == level_before, "a request the limiter rejects adds nothing to the bucket"
+    assert posted.response.status_code == http_status, posted.response.text
+    assert posted.level == posted.level_before, "a request the limiter rejects adds nothing to the bucket"
