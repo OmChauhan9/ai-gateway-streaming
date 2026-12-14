@@ -211,7 +211,16 @@ When a request that needs $T_{\text{req}}$ tokens arrives at time $t$, the limit
 
 5. **Reconciliation.** Admission charges only the prompt estimate. After a successful response, a client disconnect, or a mid-stream failure, `release_or_adjust` adds the completion tokens and keeps the level at or above 0. The level can go above $C$. Later requests then wait until it drains far enough to admit them. After a mid-stream failure, the completion count is the content events streamed before the failure. For a stream, the completion count is the number of content events (section 2). For a non-streaming response, it is the provider's `usage.completion_tokens`.
 
-When the gateway answers 502 or 503, no provider served the request, so `release_or_adjust` refunds the whole prompt estimate and the request costs the client nothing. LiteLLM's proxy also refunds its upfront token reservation when a call fails. A provider 4xx that the gateway relays keeps the prompt charge, because the fault is the client's. The gateway has no separate limit on requests, so that charge is what slows a client that keeps sending bad requests. OpenAI and Azure OpenAI also count failed requests toward their rate limits.
+When the gateway answers 502 or 503, `release_or_adjust` refunds the whole prompt estimate only if no provider worked on the request. That holds when every breaker was open, when the gateway could not connect or found no free connection in its pool, and when each provider answered 5xx, 401, or 403. LiteLLM's proxy also refunds its upfront token reservation when a call fails.
+
+The prompt charge stays if any provider call for the request failed in one of these ways:
+- It timed out or lost its connection after the request was sent. The provider may have generated, and billed, a completion.
+- It returned a 200 the gateway could not use (see What counts as a failure, section 5). The provider generated that reply.
+- It answered 429. The provider is asking the gateway to slow down, and the charge passes that on to clients, which would otherwise retry with nothing to slow them.
+
+A provider 4xx that the gateway relays keeps the prompt charge, because the fault is the client's. The gateway has no separate limit on requests, so that charge is what slows a client that keeps sending bad requests. OpenAI and Azure OpenAI also count failed requests toward their rate limits.
+
+A request that ends any other way before its response starts, such as a cancellation or an unexpected error that becomes a 500, also keeps its prompt charge. A provider may already have the request by then.
 
 The limiter runs before the cache lookup. A cache hit is charged its prompt estimate like any other request, and nothing reconciles that charge.
 
@@ -371,7 +380,7 @@ Histograms:
 
 Counters:
 - `llm_requests_total`, labelled `provider`, `model`, `status`, and `stream`. Every response the chat handler sends adds one sample, under the HTTP status the client received. A stream that fails after its headers counts as `502`, and a client disconnect as `499`. A rejection with no provider involved (413, 429, or every breaker open) uses `provider="none"`. Cache hits, and the 400 and 422 rejections that happen before the handler, add nothing.
-- `llm_tokens_total`, labelled `provider`, `model`, and `type`, where `type` is `prompt` or `completion`. Prompt tokens are the estimate. Completion tokens are content events for a stream and the provider's `usage.completion_tokens` otherwise. The gateway records them with each `llm_requests_total` sample. A stream that fails after its headers records the prompt estimate and the content events already streamed, as a client disconnect does. Other failure samples add 0 tokens. For a 413, 429, 502, or 503 the limiter charges nothing either, so the two agree. For a relayed 4xx the limiter keeps the prompt charge.
+- `llm_tokens_total`, labelled `provider`, `model`, and `type`, where `type` is `prompt` or `completion`. Prompt tokens are the estimate. Completion tokens are content events for a stream and the provider's `usage.completion_tokens` otherwise. The gateway records them with each `llm_requests_total` sample. A stream that fails after its headers records the prompt estimate and the content events already streamed, as a client disconnect does. A 502 or 503 whose prompt charge the limiter keeps (section 4) records the prompt estimate. Other failure samples add 0 tokens, and for a 413, a 429 from the limiter, or a refunded 502 or 503 the limiter charges nothing either, so the two agree. For a relayed 4xx the limiter keeps the prompt charge but the counter adds 0. A cancelled request or an unexpected 500 records no sample, though the limiter keeps its prompt charge.
 - `circuit_breaker_trips_total`, labelled `provider`. It counts every change into OPEN, manual trips included.
 - `llm_rate_limit_exceeded_total`, with no labels. It counts 429 responses from the limiter. A 413 does not count.
 - `llm_cache_hits_total`, labelled `cache_type`, which is always `exact`.
